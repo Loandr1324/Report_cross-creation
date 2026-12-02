@@ -1,4 +1,8 @@
 # Author Loik Andrey 7034@balancedv.ru
+import sys
+import traceback
+from html import escape
+
 import config
 import pandas as pd
 import smbclient
@@ -7,14 +11,35 @@ import send_mail
 from datetime import datetime, timedelta
 from dateutil.relativedelta import relativedelta
 
+# Отключаем diagnose/backtrace, чтобы Loguru не выводил значения локальных
+# переменных (в том числе пароль SMTP) в трассировках.
+logger.remove()
+logger.add(sys.stderr, diagnose=False, backtrace=False)
+
 """
 Заготовка для записи логов в файл
 logger.add(config.FILE_NAME_CONFIG,
            format="{time:DD/MM/YY HH:mm:ss} - {file} - {level} - {message}",
            level="INFO",
            rotation="1 month",
-           compression="zip")
+           compression="zip",
+           diagnose=False,
+           backtrace=False)
 """
+
+
+class ReportDataError(Exception):
+    """Ошибка, связанная с исходными данными отчёта."""
+
+
+def format_file_location(path_file):
+    """
+    Формируем описание расположения файла для сообщения об ошибке
+    :param path_file: -> str - Полный путь к файлу
+    :return: -> str - Наименование файла и путь к нему
+    """
+    file_name = path_file.replace('\\', '/').rsplit('/', 1)[-1]
+    return f"Файл: {file_name}\nПуть: {path_file}"
 
 
 def read_report(path_file):
@@ -27,29 +52,52 @@ def read_report(path_file):
         with smbclient.open_file(path_file, mode="rb") as fd:
             file_bytes = fd.read()
             return pd.read_excel(file_bytes)
-    except ConnectionError:
-        logger.error(f"Не могу подключиться к папке с отчетами:")
-        logger.error(ConnectionError)
+    except Exception as error:
+        raise ReportDataError(
+            f"Не удалось прочитать файл отчёта.\n"
+            f"{format_file_location(path_file)}\n"
+            f"Причина: {type(error).__name__}: {error}"
+        ) from error
 
 
-def rebuild_df(df):
+def rebuild_df(df, path_file=None):
     """
     Очищаем DataFrame и подготавливаем к дальнейшей работе
     :param df: DataFrame с кроссами из экселя
-    :return: Очищенный DataFrame
+    :param path_file: -> str - Путь к файлу (для сообщения об ошибке)
+    :return: Очищенный DataFrame, индекс которого содержит номер строки Excel
     """
+    file_info = f"\n{format_file_location(path_file)}" if path_file else ''
+
     mask_start = df == 'Код'
-    start_row = df[mask_start].dropna(axis=0, how='all').index.values[0]
+    start_rows = df[mask_start].dropna(axis=0, how='all').index.values
+    if len(start_rows) == 0:
+        raise ReportDataError(
+            f"В файле не найдена строка заголовка с колонкой 'Код'.{file_info}"
+        )
+    start_row = start_rows[0]
+
     df.columns = df.iloc[start_row]
     df = df[start_row + 1:]
-    df = df.dropna(axis=1, how='all').set_index('Код')
+    df = df.dropna(axis=1, how='all')
+
+    if 'Дополнительная информация' not in df.columns:
+        raise ReportDataError(
+            f"В файле не найдена колонка 'Дополнительная информация'.{file_info}"
+        )
+
+    # Сохраняем номер строки Excel, чтобы указать его в сообщении об ошибке.
+    # При чтении с header=0 индекс 0 соответствует второй строке Excel.
+    df['__EXCEL_ROW__'] = df.index + 2
+    df = df.set_index('__EXCEL_ROW__')
     return df
 
 
-def split_df(df):
+def split_df(df, path_file=None):
     """
     Разделяем на отдельные колонки данные из колонки "Дополнительная информация"
     :param df: DataFrame с колонкой "Дополнительная информация"
+    :param path_file: -> str - Путь к файлу (для сообщения об ошибке)
     :return: DataFrame с колонками из колонки "Дополнительная информация"
     """
     # Разбиваем на колонки по разделителю - ";"
@@ -65,12 +113,25 @@ def split_df(df):
         # Объединяем в один DataFrame
         df_temp = pd.concat([df_temp, df_temp2])
 
+    if df_temp.empty:
+        raise ReportDataError(
+            "Колонка 'Дополнительная информация' не содержит данных.\n"
+            f"{format_file_location(path_file) if path_file else ''}"
+        )
+
     # Разделяем на колонки по разделителю - "/"
     df_result = df_temp[0].str.split('/', expand=True)
 
-    # Используем для тестов в случае возникновения ошибок
-    problematic_rows = find_problematic_rows(df_result)
-    print(f"Проблемные строки: {problematic_rows}")
+    # Проверяем даты до преобразования, чтобы сообщить точную строку и значение
+    total_errors, total_problem_rows, problematic_rows = find_problematic_rows(df_result, source_df=df)
+    if problematic_rows:
+        message = format_problematic_rows(
+            problems=problematic_rows,
+            total_errors=total_errors,
+            total_problem_rows=total_problem_rows,
+            path_file=path_file
+        )
+        raise ReportDataError(message)
 
     # Меняем формат Даты
     df_result[0] = pd.to_datetime(df_result[0], format="%d.%m.%Y %H:%M:%S")
@@ -84,21 +145,99 @@ def split_df(df):
     return df_result
 
 
-def find_problematic_rows(df_result):
+def find_problematic_rows(df_result, source_df=None, max_rows=20):
     """
-    Проверка на ошибки при преобразовании первой колонки в дату
-    """
-    problematic_indices = []
+    Проверка на ошибки при преобразовании первой колонки в дату.
 
-    for idx, value in enumerate(df_result[0]):
+    :param df_result: DataFrame после разделения колонки "Дополнительная информация"
+    :param source_df: исходный DataFrame, индекс которого содержит номер строки Excel
+    :param max_rows: максимальное количество строк для подробного описания
+    :return: tuple -> (общее количество ошибок, количество проблемных строк Excel,
+                       список проблемных строк)
+    """
+    problems = []
+    seen_rows = set()
+    total_errors = 0
+
+    for position, value in enumerate(df_result[0]):
         try:
             pd.to_datetime(value, format="%d.%m.%Y %H:%M:%S")
-        except ValueError:
-            problematic_indices.append(idx)
-            print(f"Ошибка в строке {idx}: '{value}'")
-            print(f"Строка: {df_result.iloc[idx]}")
+        except (ValueError, TypeError):
+            total_errors += 1
+            row_number = df_result.index[position]
 
-    return problematic_indices
+            # Одну и ту же строку Excel может содержать несколько сегментов,
+            # поэтому в письме показываем её только один раз.
+            if row_number in seen_rows:
+                continue
+            seen_rows.add(row_number)
+
+            if len(problems) < max_rows:
+                source_row = None
+                if source_df is not None:
+                    try:
+                        source_row = source_df.loc[row_number].to_dict()
+                    except KeyError:
+                        source_row = None
+                problems.append({
+                    'row': row_number,
+                    'value': value,
+                    'source': source_row,
+                })
+
+    return total_errors, len(seen_rows), problems
+
+
+def _short_value(value, limit=300):
+    """Сокращаем длинные значения для сообщения об ошибке."""
+    text = str(value)
+    if len(text) > limit:
+        return text[:limit] + '...'
+    return text
+
+
+def format_problematic_rows(problems, total_errors, total_problem_rows, path_file=None):
+    """
+    Формируем понятное описание ошибок в исходных данных.
+
+    :param problems: список проблемных строк из find_problematic_rows()
+    :param total_errors: общее количество ошибок
+    :param total_problem_rows: общее количество проблемных строк Excel
+    :param path_file: путь к файлу с ошибкой
+    :return: -> str - текст сообщения об ошибке
+    """
+    lines = [
+        'Обнаружены некорректные данные в колонке "Дата".',
+        'Ожидаемый формат: ДД.ММ.ГГГГ ЧЧ:ММ:СС.',
+    ]
+    if path_file:
+        lines.append(format_file_location(path_file))
+    lines.append(
+        f"Всего ошибок: {total_errors}. Проблемных строк Excel: {total_problem_rows}."
+    )
+    lines.append('')
+
+    for problem in problems:
+        lines.append(f"Строка Excel №{problem['row']}: значение '{problem['value']}'")
+        source_row = problem.get('source')
+        if source_row:
+            details = []
+            for column, value in source_row.items():
+                if pd.isna(value):
+                    continue
+                details.append(f"{column}={_short_value(value)!r}")
+            if details:
+                lines.append('Исходные данные строки: ' + '; '.join(details))
+        lines.append('')
+
+    if total_problem_rows > len(problems):
+        lines.append(
+            f"Показаны первые {len(problems)} из {total_problem_rows} проблемных строк. "
+            f"Исправьте данные и запустите отчёт повторно."
+        )
+    else:
+        lines.append("Исправьте данные и запустите отчёт повторно.")
+    return '\n'.join(lines)
 
 
 def date_report():
@@ -129,7 +268,9 @@ def filter_df_by_date(df, date_filter: datetime, month_report=False, year_report
         date_filter_start = datetime(date_filter.year, date_filter.month, 1)
         date_filter_end = datetime(date_filter.year, date_filter.month, 1) + relativedelta(months=1)
     else:
-        exit()
+        raise ValueError(
+            "Не указан период фильтрации: передайте month_report=True или year_report=True."
+        )
     # logger.info(f"Оставляем в отчете данные за период: {period}")
     df = df.loc[df['Дата'] >= date_filter_start]
     df = df.loc[df['Дата'] < date_filter_end]
@@ -157,34 +298,45 @@ def get_report_cross():
     :return: dict -> c очищенными данными и количеством связей
     """
     # Получаем список файлов на сервере
-    smbclient.ClientConfig(username=config.LOCAL_PATH['USER'], password=config.LOCAL_PATH['PSW'])
     path = config.LOCAL_PATH['PATH']
-    list_file = []
     try:
+        smbclient.ClientConfig(username=config.LOCAL_PATH['USER'], password=config.LOCAL_PATH['PSW'])
         list_file = smbclient.listdir(path)
         logger.info(f"Получили список файлов с отчётами: {list_file}")
-    except ConnectionError:
-        logger.error(f"Не могу подключиться к папке с отчетами:")
-        logger.error(ConnectionError)
+    except Exception as error:
+        raise ReportDataError(
+            f"Не удалось получить список файлов из папки с отчётами.\n"
+            f"Путь: {path}\n"
+            f"Причина: {type(error).__name__}: {error}"
+        ) from error
+
+    files_report = [
+        item for item in list_file
+        if item.lower().endswith('.xlsx') and not item.startswith('~$')
+    ]
+    if not files_report:
+        raise ReportDataError(
+            f"В папке с отчётами не найдено ни одного файла .xlsx.\n"
+            f"Путь: {path}"
+        )
 
     # Обрабатываем файлы с отчетами и сохраняем в словарь
     dict_df = dict()
     df_cross_total = pd.DataFrame()
-    for item in list_file:
-        if item.endswith('.xlsx'):
-            path_file = path + "\\" + item
-
+    for item in files_report:
+        path_file = path + "\\" + item
+        try:
             logger.info(f"Считываем файл: '{item}' с локального сервера")
             df_cross = read_report(path_file)
 
             logger.info("Парсим колонку 'Дополнительная информация'")
-            df_cross = rebuild_df(df_cross)  # Очищаем DataFrame
-            df_cross = split_df(df_cross)  # Разделяем по колонкам
+            df_cross = rebuild_df(df_cross, path_file=path_file)  # Очищаем DataFrame
+            df_cross = split_df(df_cross, path_file=path_file)  # Разделяем по колонкам
 
             logger.info("Оставляем данные за год отчета")
             df_cross = filter_df_by_date(df_cross, date_report(), year_report=True)
 
-            logger.info("Добавляем данные в общий DatFrame по всем типам связи")
+            logger.info("Добавляем данные в общий DataFrame по всем типам связи")
             df_cross_total = pd.concat([df_cross_total, df_cross])
 
             logger.info("Сохраняем данные в словарь")
@@ -194,6 +346,21 @@ def get_report_cross():
                 dict_df['Н'] = df_cross
             else:
                 dict_df['М'] = df_cross
+        except ReportDataError:
+            raise
+        except Exception as error:
+            raise ReportDataError(
+                f"Ошибка обработки файла.\n"
+                f"{format_file_location(path_file)}\n"
+                f"Причина: {type(error).__name__}: {error}"
+            ) from error
+
+    if df_cross_total.empty:
+        raise ReportDataError(
+            "Не удалось получить данные для отчёта: после обработки файлов "
+            "не осталось ни одной записи за отчётный период.\n"
+            f"Путь: {path}"
+        )
 
     logger.info("Добавляем общие данные в словарь")
     dict_df['T'] = df_cross_total
@@ -314,6 +481,49 @@ def send_file_to_mail(files):
         'Temp_file': files
     }
     send_mail.send(message)
+
+
+def send_error_report(error):
+    """
+    Отправляем письмо об ошибке формирования отчёта.
+
+    :param error: исключение, из-за которого отчёт не был сформирован
+    :return:
+    """
+    try:
+        period = date_report()
+        error_text = ''.join(
+            traceback.format_exception(type(error), error, error.__traceback__)
+        )
+        email_content = f"""
+        <html>
+        <body>
+            <p>Не удалось сформировать или отправить отчёт «Связи кроссов» за
+               <b>{period.strftime('%m.%Y')}</b>.</p>
+            <p><b>Тип ошибки:</b> {escape(type(error).__name__)}<br>
+               <b>Дата и время:</b> {datetime.now().strftime('%d.%m.%Y %H:%M:%S')}</p>
+            <p><b>Описание ошибки:</b></p>
+            <pre style="white-space: pre-wrap;">{escape(str(error))}</pre>
+            <p><b>Трассировка:</b></p>
+            <pre style="white-space: pre-wrap;">{escape(error_text)}</pre>
+            <p>Проверьте исходные файлы, исправьте данные и запустите отчёт повторно.</p>
+        </body>
+        </html>
+        """
+        message = {
+            'Subject': f"[ОШИБКА] Отчёт «Связи кроссов» за {period.strftime('%Y-%m')}",
+            'email_content': email_content,
+            'To': config.TO_EMAILS['TO_ERROR'],
+            'File_name': [],
+            'Temp_file': []
+        }
+        send_mail.send(message)
+        logger.info(f"Письмо об ошибке отправлено: {config.TO_EMAILS['TO_ERROR']}")
+    except Exception as mail_error:
+        logger.exception(
+            f"Не удалось отправить письмо об ошибке: "
+            f"{type(mail_error).__name__}: {mail_error}"
+        )
 
 
 def set_period(df):
@@ -546,15 +756,23 @@ def run_old():
 
 
 def run():
-    # Получаем данные в виде словаря
-    df_dict = get_report_cross()
-    # Записываем полученный данные в эксель
-    file = report_to_excel(df_dict)
-    logger.info(file)
+    try:
+        # Получаем данные в виде словаря
+        df_dict = get_report_cross()
+        # Записываем полученный данные в эксель
+        file = report_to_excel(df_dict)
+        logger.info(file)
 
-    logger.info('Отправляем файл на почту')
-    send_file_to_mail(file)
-    logger.info('Программа завершила работу')
+        logger.info('Отправляем файл на почту')
+        send_file_to_mail(file)
+        logger.info('Программа завершила работу')
+    except Exception as error:
+        logger.exception(
+            f"Работа программы прервана: {type(error).__name__}: {error}"
+        )
+        send_error_report(error)
+        # Пробрасываем ошибку дальше, чтобы cron получил ненулевой код возврата
+        raise
 
 
 if __name__ == '__main__':

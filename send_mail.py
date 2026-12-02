@@ -19,42 +19,46 @@ def send(message=None):
         'email_content': str - Текст письма,
         'To': list - Список с адресами получателей,
         'File_name': list - Наименование файла, которое будет отображаться в письме,
-        'Temp_file': list - Наименование файла, которое будет добавлено к письму,
+        'Temp_file': list - Наименование файла, которое будет добавлено к письму
+                                (может быть пустым, если письмо без вложений),
         }
     :return:
     """
     if message is None:
-        logger.error("No options to send email. Pass all parameters to the function: 'message'")
-    else:
-        addr_from = EMAIL_CONFIG['FROM']  # Отправитель
-        addr_to = message['To']  # Получатель
-        password = EMAIL_CONFIG['PSW']  # Пароль
+        raise ValueError("Не переданы параметры письма. Передайте словарь 'message'.")
 
-        logger.info(f"Send message to emails {addr_to}")
+    addr_from = EMAIL_CONFIG['FROM']  # Отправитель
+    addr_to = message.get('To') or []  # Получатель
+    if not addr_to:
+        raise ValueError("Не указаны получатели письма ('To').")
+    password = EMAIL_CONFIG['PSW']  # Пароль
 
-        msg = MIMEMultipart()  # Создаем сообщение
-        msg['From'] = addr_from  # Адресат
-        msg['To'] = ','.join(addr_to)  # Получатель
-        msg['Subject'] = message['Subject']  # Тема сообщения
+    logger.info(f"Отправляем письмо на адреса: {addr_to}")
 
-        # Текст сообщения в формате html
-        email_content = message['email_content']
+    msg = MIMEMultipart()  # Создаем сообщение
+    msg['From'] = addr_from  # Адресат
+    msg['To'] = ','.join(addr_to)  # Получатель
+    msg['Subject'] = message['Subject']  # Тема сообщения
 
-        msg.attach(MIMEText(email_content, 'html'))  # Добавляем в сообщение html
+    # Текст сообщения в формате html
+    email_content = message['email_content']
 
-        # Присоединяем файл к письму
-        for i in range(len(message['Temp_file'])):
-            part = MIMEBase('application', "octet-stream")
-            part.set_payload(open(message['Temp_file'][i], "rb").read())
-            encoders.encode_base64(part)
-            part.add_header('Content-Disposition', 'attachment', filename=('utf-8', 'fr', message['Temp_file'][i]))
-            msg.attach(part)
+    msg.attach(MIMEText(email_content, 'html'))  # Добавляем в сообщение html
 
-        server = smtplib.SMTP_SSL('smtp.yandex.ru', 465)  # Создаем объект SMTP
-        server.login(addr_from, password)  # Получаем доступ
-        server.send_message(msg)  # Отправляем сообщение
-        server.quit()  # Выходим
+    # Присоединяем файлы к письму (для письма об ошибке вложений может не быть)
+    for file_name in message.get('Temp_file') or []:
+        part = MIMEBase('application', "octet-stream")
+        with open(file_name, "rb") as file:
+            part.set_payload(file.read())
+        encoders.encode_base64(part)
+        part.add_header('Content-Disposition', 'attachment', filename=('utf-8', 'fr', file_name))
+        msg.attach(part)
 
-        logger.info("Mail sending completed")
+    server = smtplib.SMTP_SSL('smtp.yandex.ru', 465, timeout=30)  # Создаем объект SMTP
+    server.login(addr_from, password)  # Получаем доступ
+    server.send_message(msg)  # Отправляем сообщение
+    server.quit()  # Выходим
+
+    logger.info("Письмо отправлено")
     return
 
